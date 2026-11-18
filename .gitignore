@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+data/
+*.npy
+*.hdf5
+.ipynb_checkpoints/
+build/
+*.o
