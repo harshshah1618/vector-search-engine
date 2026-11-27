@@ -10,8 +10,16 @@ class HNSW:
     line up with the indices returned by brute_force.knn on the same data.
     """
 
-    def __init__(self, dim: int, M: int = 16, ef_construction: int = 100, seed: int = 0):
+    def __init__(
+        self,
+        dim: int,
+        M: int = 16,
+        ef_construction: int = 100,
+        seed: int = 0,
+        heuristic: bool = True,
+    ):
         self.dim = dim
+        self.heuristic = heuristic
         self.M = M
         self.M0 = 2 * M  # layer 0 gets twice the links, as in the paper
         self.ef_construction = ef_construction
@@ -64,8 +72,32 @@ class HNSW:
         return sorted((-d, n) for d, n in best)
 
     def _select_neighbors(self, q: np.ndarray, candidates, m: int):
-        """Keep the m closest candidates. candidates: list of (dist, id)."""
-        return [n for _, n in sorted(candidates)[:m]]
+        """Pick up to m neighbors from candidates, a list of (dist, id)."""
+        candidates = sorted(candidates)
+        if not self.heuristic or len(candidates) <= m:
+            return [n for _, n in candidates[:m]]
+        return self._select_heuristic(candidates, m)
+
+    def _select_heuristic(self, candidates, m: int):
+        """Algorithm 4 from the paper (keepPrunedConnections on).
+
+        A candidate is kept only if it is closer to q than to every neighbor
+        already kept. This spreads links across directions instead of
+        bunching them inside one cluster, which matters a lot on clustered data.
+        Pruned candidates fill any leftover slots, closest first.
+        """
+        kept, pruned = [], []
+        for d, c in candidates:
+            if len(kept) >= m:
+                break
+            if kept:
+                dk = self._dist(self.data[c], kept)
+                if (dk < d).any():
+                    pruned.append(c)
+                    continue
+            kept.append(c)
+        kept.extend(pruned[: m - len(kept)])
+        return kept
 
     def _prune(self, node: int, layer: int) -> None:
         m_max = self.M0 if layer == 0 else self.M

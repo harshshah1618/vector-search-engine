@@ -49,3 +49,32 @@ def test_incremental_add_matches_shape():
     index.add(data[300:])
     assert len(index) == 600
     assert index.search_batch(q[:5], k=10).shape == (5, 10)
+
+
+def _clustered(n=3000, dim=16, n_clusters=30, nq=100, seed=1):
+    rng = np.random.default_rng(seed)
+    centers = rng.standard_normal((n_clusters, dim)) * 10
+    labels = rng.integers(0, n_clusters, n + nq)
+    pts = (centers[labels] + rng.standard_normal((n + nq, dim))).astype(np.float32)
+    return pts[:n], pts[n:]
+
+
+def test_heuristic_keeps_degree_bounds():
+    data, _ = _clustered(n=1000)
+    index = HNSW(dim=data.shape[1], M=8, heuristic=True)
+    index.add(data)
+    for layer, adj in enumerate(index.graph):
+        cap = index.M0 if layer == 0 else index.M
+        assert all(len(v) <= cap for v in adj.values())
+
+
+def test_heuristic_not_worse_on_clustered_data():
+    data, q = _clustered()
+    truth = knn(data, q, 10)
+    recalls = {}
+    for h in (False, True):
+        index = HNSW(dim=data.shape[1], M=8, ef_construction=64, heuristic=h)
+        index.add(data)
+        recalls[h] = recall_at_k(index.search_batch(q, k=10, ef=32), truth, 10)
+    assert recalls[True] > recalls[False]
+    assert recalls[True] > 0.9
