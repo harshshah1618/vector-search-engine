@@ -1,4 +1,5 @@
 import heapq
+import json
 
 import numpy as np
 
@@ -18,6 +19,8 @@ class HNSW:
         seed: int = 0,
         heuristic: bool = True,
     ):
+        if M < 2:
+            raise ValueError("M must be >= 2")  # mL = 1 / log(M)
         self.dim = dim
         self.heuristic = heuristic
         self.M = M
@@ -46,7 +49,9 @@ class HNSW:
         """Beam search on one layer. Returns list of (dist, id) sorted ascending."""
         adj = self.graph[layer]
         visited = set(entry_points)
-        d0 = self._dist(q, list(entry_points))
+        # tolist() turns float32 into Python floats (exactly), which are much
+        # cheaper to compare in the heaps than NumPy scalars.
+        d0 = self._dist(q, list(entry_points)).tolist()
         candidates = [(d, e) for d, e in zip(d0, entry_points)]  # min-heap
         heapq.heapify(candidates)
         best = [(-d, e) for d, e in candidates]  # max-heap of current top ef
@@ -62,7 +67,7 @@ class HNSW:
             if not nbrs:
                 continue
             visited.update(nbrs)
-            for dn, n in zip(self._dist(q, nbrs), nbrs):
+            for dn, n in zip(self._dist(q, nbrs).tolist(), nbrs):
                 if len(best) < ef or dn < -best[0][0]:
                     heapq.heappush(candidates, (dn, n))
                     heapq.heappush(best, (-dn, n))
@@ -85,17 +90,24 @@ class HNSW:
         already kept. This spreads links across directions instead of
         bunching them inside one cluster, which matters a lot on clustered data.
         Pruned candidates fill any leftover slots, closest first.
+
+        Distances are computed once per kept node (to all candidates at once),
+        so this costs at most m distance calls rather than one per candidate.
         """
+        ids = [c for _, c in candidates]
+        d = np.array([dc for dc, _ in candidates], dtype=np.float32)
+        vecs = self.data[ids]
+        shadowed = np.zeros(len(ids), dtype=bool)  # closer to a kept node than to q
         kept, pruned = [], []
-        for d, c in candidates:
+        for i, c in enumerate(ids):
             if len(kept) >= m:
                 break
-            if kept:
-                dk = self._dist(self.data[c], kept)
-                if (dk < d).any():
-                    pruned.append(c)
-                    continue
+            if shadowed[i]:
+                pruned.append(c)
+                continue
             kept.append(c)
+            diff = vecs - vecs[i]
+            shadowed |= np.einsum("ij,ij->i", diff, diff) < d
         kept.extend(pruned[: m - len(kept)])
         return kept
 
@@ -106,7 +118,7 @@ class HNSW:
             return
         d = self._dist(self.data[node], nbrs)
         self.graph[layer][node] = self._select_neighbors(
-            self.data[node], list(zip(d, nbrs)), m_max
+            self.data[node], list(zip(d.tolist(), nbrs)), m_max
         )
 
     def _insert(self, idx: int) -> None:
@@ -162,6 +174,70 @@ class HNSW:
         return np.array([n for _, n in found[:k]], dtype=np.int64)
 
     def search_batch(self, queries: np.ndarray, k: int, ef: int = 50) -> np.ndarray:
-        """Run search() for each row of queries. Returns (n_queries, k) ids."""
+        """Run search() for each row of queries. Returns (n_queries, k) ids.
+
+        Rows with fewer than k results are padded with -1, as FAISS does.
+        """
         queries = np.asarray(queries, dtype=np.float32).reshape(-1, self.dim)
-        return np.stack([self.search(q, k, ef) for q in queries])
+        out = np.full((len(queries), k), -1, dtype=np.int64)
+        for row, q in zip(out, queries):
+            found = self.search(q, k, ef)
+            row[: len(found)] = found
+        return out
+
+    def layer_csr(self, layer: int):
+        """One layer as CSR: (offsets of length n + 1, neighbors), both int32."""
+        adj = self.graph[layer] if layer < len(self.graph) else {}
+        offsets = np.zeros(len(self) + 1, dtype=np.int32)
+        for node, nbrs in adj.items():
+            offsets[node + 1] = len(nbrs)
+        np.cumsum(offsets, out=offsets)
+        neighbors = np.empty(int(offsets[-1]), dtype=np.int32)
+        for node, nbrs in adj.items():
+            start = int(offsets[node])
+            neighbors[start : start + len(nbrs)] = nbrs
+        return offsets, neighbors
+
+    def save(self, path) -> None:
+        """Write the index to an .npz file (no pickling). See ``load``."""
+        meta = {
+            "dim": self.dim,
+            "M": self.M,
+            "ef_construction": self.ef_construction,
+            "heuristic": self.heuristic,
+            "entry": self.entry,
+            "max_level": self.max_level,
+            "n_layers": len(self.graph),
+            "rng": self.rng.bit_generator.state,
+        }
+        arrays = {
+            "meta": np.array(json.dumps(meta)),
+            "data": self.data,
+            "levels": np.array(self.levels, dtype=np.int32),
+        }
+        for layer in range(len(self.graph)):
+            arrays[f"offsets{layer}"], arrays[f"neighbors{layer}"] = self.layer_csr(layer)
+        # A file object keeps np.savez from appending .npz to the given name.
+        with open(path, "wb") as f:
+            np.savez(f, **arrays)
+
+    @classmethod
+    def load(cls, path) -> "HNSW":
+        """Read an index written by ``save``. Adding more vectors continues
+        exactly where the saved index left off."""
+        with np.load(path, allow_pickle=False) as f:
+            meta = json.loads(f["meta"].item())
+            index = cls(meta["dim"], meta["M"], meta["ef_construction"], heuristic=meta["heuristic"])
+            index.rng.bit_generator.state = meta["rng"]
+            index.data = f["data"]
+            levels = f["levels"]
+            index.levels = levels.tolist()
+            index.entry, index.max_level = meta["entry"], meta["max_level"]
+            for layer in range(meta["n_layers"]):
+                offsets = f[f"offsets{layer}"].tolist()
+                neighbors = f[f"neighbors{layer}"].tolist()
+                index.graph.append({
+                    node: neighbors[offsets[node] : offsets[node + 1]]
+                    for node in np.flatnonzero(levels >= layer).tolist()
+                })
+        return index
