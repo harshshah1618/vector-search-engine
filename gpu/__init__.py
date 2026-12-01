@@ -1,5 +1,6 @@
-"""CUDA port of search primitives. K1 (batched L2) is in ``l2``."""
+"""CUDA port of search primitives: batched L2 and top-k selection."""
 
 from gpu.l2 import cuda_available, pairwise_squared_l2
+from gpu.topk import topk_indices
 
-__all__ = ["cuda_available", "pairwise_squared_l2"]
+__all__ = ["cuda_available", "pairwise_squared_l2", "topk_indices"]
