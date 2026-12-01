@@ -1,10 +1,10 @@
 """Batched layer-0 HNSW beam search (plan item 4, kernel K3).
 
-Upper layers are a single greedy hop, so they stay in ``HNSW._search_layer``.
-The base layer is the expensive one: ``search_batch`` runs it for every query
-with the same beam loop as the CPU index. The CUDA kernel is
-``layer0_search.cu``; the NumPy path is what the tests check against
-``HNSW.search_batch``.
+Upper layers are a cheap greedy descent, done on the host for all queries at
+once. The base layer is the expensive one: it runs for every query with the
+same beam loop as the CPU index. The CUDA kernel is ``layer0_search.cu``; the
+NumPy path is the reference the kernel is tested against, and it returns
+exactly what ``HNSW.search_batch`` does.
 """
 
 from pathlib import Path
@@ -24,21 +24,16 @@ KERNEL_SOURCE = Path(__file__).with_name("layer0_search.cu")
 # Upper bound on per-launch scratch (visited flags, candidate heaps, beams).
 # Larger query batches are split into several launches.
 CUDA_SCRATCH_BYTES = 256 << 20
+# Candidate heap slots per query: CAND_FACTOR * ef, but at least CAND_MIN.
+CAND_FACTOR = 4
+CAND_MIN = 64
+# Queries per step of the host-side descent, which bounds its temporaries.
+DESCENT_CHUNK = 1024
 
 
 def layer0_csr(index):
     """CSR of ``index.graph[0]``. Offsets are length n+1, neighbors are int32."""
-    n = len(index)
-    adj = index.graph[0] if index.graph else {}
-    offsets = np.zeros(n + 1, dtype=np.int32)
-    for node, nbrs in adj.items():
-        offsets[node + 1] = len(nbrs)
-    np.cumsum(offsets, out=offsets)
-    neighbors = np.empty(int(offsets[-1]), dtype=np.int32)
-    for node, nbrs in adj.items():
-        start = int(offsets[node])
-        neighbors[start : start + len(nbrs)] = nbrs
-    return offsets, neighbors
+    return index.layer_csr(0)
 
 
 def search_layer0(data, offsets, neighbors, queries, entries, ef: int, backend="auto") -> np.ndarray:
@@ -67,41 +62,94 @@ def search_layer0(data, offsets, neighbors, queries, entries, ef: int, backend="
     if n_queries == 0:
         return np.empty((0, ef), dtype=np.int64)
 
-    chosen = _resolve_backend(backend, ef)
-    if chosen == "cuda":
-        found = _cuda_layer0(data, offsets, neighbors, queries, entries, ef)
+    if _resolve_backend(backend, ef) == "cuda":
+        found = _CudaGraph(data, offsets, neighbors).search(queries, entries, ef)
     else:
-        found = np.stack([
-            _search_one(queries[qi], data, offsets, neighbors, int(entries[qi]), ef)
-            for qi in range(n_queries)
-        ])
+        found = _numpy_layer0(data, offsets, neighbors, queries, entries, ef)
     return found.astype(np.int64, copy=False)
 
 
-def search_batch(index, queries, k: int, ef: int = 50, backend="auto") -> np.ndarray:
-    """Approximate k-NN for each query.
+class GraphSearcher:
+    """A searchable snapshot of an ``HNSW`` index.
 
-    Greedy descent through layers above 0 uses the CPU index. Layer 0 uses
-    ``search_layer0``. ``ef`` is raised to at least ``k``, matching
-    ``HNSW.search``.
+    The graph is flattened once, and uploaded once on the first CUDA search, so
+    repeated batches only pay for the search. Vectors added to the index later
+    are not seen; make a new searcher for those.
     """
-    queries = np.asarray(queries, dtype=np.float32).reshape(-1, index.dim)
-    if k < 0:
-        raise ValueError("k must be >= 0")
-    if k == 0 or index.entry is None or len(queries) == 0:
-        return np.empty((len(queries), 0), dtype=np.int64)
-    ef_search = max(int(ef), int(k))
-    offsets, neighbors = layer0_csr(index)
-    entries = np.empty(len(queries), dtype=np.int32)
-    for qi, q in enumerate(queries):
-        ep = [index.entry]
-        for level in range(index.max_level, 0, -1):
-            ep = [index._search_layer(q, ep, 1, level)[0][1]]
-        entries[qi] = ep[0]
-    found = search_layer0(
-        index.data, offsets, neighbors, queries, entries, ef_search, backend=backend
-    )
-    return found[:, :k]
+
+    def __init__(self, index, backend="auto"):
+        self.dim = index.dim
+        self.backend = backend
+        self.data = index.data
+        self.entry = index.entry
+        self.offsets, self.neighbors = layer0_csr(index)
+        self.upper = [_padded_layer(index, l) for l in range(index.max_level, 0, -1)]
+        self._cuda_graph = None
+
+    def search_batch(self, queries, k: int, ef: int = 50) -> np.ndarray:
+        """Approximate k-NN ids of shape (n_queries, k), closest first, padded
+        with -1. ``ef`` is raised to at least ``k``, matching ``HNSW.search``."""
+        queries = np.asarray(queries, dtype=np.float32).reshape(-1, self.dim)
+        if k < 0:
+            raise ValueError("k must be >= 0")
+        if k == 0 or self.entry is None or len(queries) == 0:
+            return np.full((len(queries), k), -1, dtype=np.int64)
+        ef = max(int(ef), int(k))
+        chosen = _resolve_backend(self.backend, ef)
+        entries = np.concatenate([
+            self._descend(queries[start : start + DESCENT_CHUNK])
+            for start in range(0, len(queries), DESCENT_CHUNK)
+        ])
+        if chosen == "cuda":
+            if self._cuda_graph is None:
+                self._cuda_graph = _CudaGraph(self.data, self.offsets, self.neighbors)
+            found = self._cuda_graph.search(queries, entries, ef)
+        else:
+            found = _numpy_layer0(self.data, self.offsets, self.neighbors, queries, entries, ef)
+        return found[:, :k].astype(np.int64, copy=False)
+
+    def _descend(self, queries: np.ndarray) -> np.ndarray:
+        """Layer-0 entry id of each query.
+
+        Moving to the first closest neighbor until nothing is strictly closer is
+        what ``HNSW._search_layer`` does with ``ef=1``.
+        """
+        cur = np.full(len(queries), self.entry, dtype=np.int32)
+        cur_d = _row_dists(self.data, queries, cur)
+        for rows, adj in self.upper:
+            active = np.arange(len(queries))
+            while len(active):
+                nbrs = adj[rows[cur[active]]]
+                who, slot = np.nonzero(nbrs >= 0)
+                d = np.full(nbrs.shape, np.inf, dtype=np.float32)
+                d[who, slot] = _row_dists(self.data, queries[active[who]], nbrs[who, slot])
+                best = d.argmin(axis=1)
+                best_d = np.take_along_axis(d, best[:, None], axis=1)[:, 0]
+                best_id = np.take_along_axis(nbrs, best[:, None], axis=1)[:, 0]
+                moved = best_d < cur_d[active]
+                active = active[moved]
+                cur[active], cur_d[active] = best_id[moved], best_d[moved]
+        return cur
+
+
+def search_batch(index, queries, k: int, ef: int = 50, backend="auto") -> np.ndarray:
+    """One-off ``GraphSearcher(index, backend).search_batch(queries, k, ef)``.
+
+    Keep a ``GraphSearcher`` around instead when searching more than one batch.
+    """
+    return GraphSearcher(index, backend).search_batch(queries, k, ef)
+
+
+def _padded_layer(index, layer: int):
+    """An upper layer as (row of each node id, neighbors padded with -1)."""
+    adj = index.graph[layer]
+    rows = np.full(len(index), -1, dtype=np.int32)
+    rows[list(adj)] = np.arange(len(adj))
+    width = max(1, max(len(nbrs) for nbrs in adj.values()))
+    padded = np.full((len(adj), width), -1, dtype=np.int32)
+    for row, nbrs in enumerate(adj.values()):
+        padded[row, : len(nbrs)] = nbrs
+    return rows, padded
 
 
 def _resolve_backend(backend: str, ef: int) -> str:
@@ -121,8 +169,16 @@ def _resolve_backend(backend: str, ef: int) -> str:
 
 
 def _row_dists(data: np.ndarray, q: np.ndarray, ids) -> np.ndarray:
+    """Squared L2 from each ``data[ids]`` row to ``q`` (one row, or one per id)."""
     diff = data[ids] - q
     return np.einsum("ij,ij->i", diff, diff)
+
+
+def _numpy_layer0(data, offsets, neighbors, queries, entries, ef: int) -> np.ndarray:
+    return np.stack([
+        _search_one(q, data, offsets, neighbors, int(entry), ef)
+        for q, entry in zip(queries, entries)
+    ])
 
 
 def _search_one(q, data, offsets, neighbors, entry: int, ef: int) -> np.ndarray:
@@ -162,62 +218,74 @@ def _search_one(q, data, offsets, neighbors, entry: int, ef: int) -> np.ndarray:
     return out
 
 
-def _queries_per_launch(n_vectors: int) -> int:
+def _cand_cap(n_vectors: int, ef: int) -> int:
+    """Candidate slots per query. A node is pushed at most once, so n + 1 is enough."""
+    return max(ef + 1, min(n_vectors + 1, max(CAND_FACTOR * ef, CAND_MIN)))
+
+
+def _queries_per_launch(n_vectors: int, ef: int) -> int:
     """How many queries fit in CUDA_SCRATCH_BYTES of per-query scratch.
 
-    Each query needs a visited byte plus a candidate (float32, int32) slot per
-    database vector, and a beam of CUDA_K_MAX + 1 pairs.
+    Each query needs a visited bit per database vector, plus (float32, int32)
+    pairs for the candidate heap and the beam, plus two int32 heap sizes.
     """
-    per_query = n_vectors * (1 + 4 + 4) + (CUDA_K_MAX + 1) * (4 + 4) + 8
+    words = (n_vectors + 31) // 32
+    per_query = 4 * words + 8 * (_cand_cap(n_vectors, ef) + ef + 1) + 8
     return max(1, CUDA_SCRATCH_BYTES // per_query)
 
 
-def _cuda_layer0(data, offsets, neighbors, queries, entries, ef: int) -> np.ndarray:
-    n_queries = queries.shape[0]
-    n_vectors = data.shape[0]
-    chunk = min(n_queries, _queries_per_launch(n_vectors))
+class _CudaGraph:
+    """Vectors and layer-0 graph held in device memory."""
 
-    d_data = _numba_cuda.to_device(np.ascontiguousarray(data))
-    d_offsets = _numba_cuda.to_device(offsets)
-    # Numba cannot take a zero-length device array, so give it one dummy slot.
-    d_neighbors = _numba_cuda.to_device(neighbors if len(neighbors) else np.zeros(1, np.int32))
-
-    # Scratch is allocated once at chunk size and reused by every launch.
-    visited = _numba_cuda.device_array((chunk, n_vectors), dtype=np.uint8)
-    cand_d = _numba_cuda.device_array((chunk, n_vectors), dtype=np.float32)
-    cand_i = _numba_cuda.device_array((chunk, n_vectors), dtype=np.int32)
-    cand_size = _numba_cuda.device_array(chunk, dtype=np.int32)
-    best_d = _numba_cuda.device_array((chunk, CUDA_K_MAX + 1), dtype=np.float32)
-    best_i = _numba_cuda.device_array((chunk, CUDA_K_MAX + 1), dtype=np.int32)
-    best_size = _numba_cuda.device_array(chunk, dtype=np.int32)
-
-    out = np.empty((n_queries, ef), dtype=np.int32)
-    threads = 128
-    for start in range(0, n_queries, chunk):
-        stop = min(start + chunk, n_queries)
-        rows = stop - start
-        d_out = _numba_cuda.device_array((rows, ef), dtype=np.int32)
-        blocks = (rows + threads - 1) // threads
-        _clear_visited[blocks, threads](visited, rows)
-        _layer0_beam[blocks, threads](
-            _numba_cuda.to_device(np.ascontiguousarray(queries[start:stop])),
-            d_data,
-            d_offsets,
-            d_neighbors,
-            _numba_cuda.to_device(np.ascontiguousarray(entries[start:stop])),
-            d_out,
-            visited,
-            cand_d,
-            cand_i,
-            cand_size,
-            best_d,
-            best_i,
-            best_size,
-            ef,
+    def __init__(self, data, offsets, neighbors):
+        self.n_vectors = data.shape[0]
+        self.data = _numba_cuda.to_device(np.ascontiguousarray(data))
+        self.offsets = _numba_cuda.to_device(offsets)
+        # Numba cannot take a zero-length device array, so give it one dummy slot.
+        self.neighbors = _numba_cuda.to_device(
+            neighbors if len(neighbors) else np.zeros(1, np.int32)
         )
-        out[start:stop] = d_out.copy_to_host()
-    _numba_cuda.synchronize()
-    return out
+
+    def search(self, queries, entries, ef: int) -> np.ndarray:
+        n_queries = queries.shape[0]
+        chunk = min(n_queries, _queries_per_launch(self.n_vectors, ef))
+        words = (self.n_vectors + 31) // 32
+        cap = _cand_cap(self.n_vectors, ef)
+
+        # Scratch is allocated once at chunk size and reused by every launch.
+        visited = _numba_cuda.device_array((chunk, words), dtype=np.uint32)
+        cand_d = _numba_cuda.device_array((chunk, cap), dtype=np.float32)
+        cand_i = _numba_cuda.device_array((chunk, cap), dtype=np.int32)
+        cand_size = _numba_cuda.device_array(chunk, dtype=np.int32)
+        best_d = _numba_cuda.device_array((chunk, ef + 1), dtype=np.float32)
+        best_i = _numba_cuda.device_array((chunk, ef + 1), dtype=np.int32)
+        best_size = _numba_cuda.device_array(chunk, dtype=np.int32)
+
+        out = np.empty((n_queries, ef), dtype=np.int32)
+        threads = 128
+        for start in range(0, n_queries, chunk):
+            stop = min(start + chunk, n_queries)
+            rows = stop - start
+            d_out = _numba_cuda.device_array((rows, ef), dtype=np.int32)
+            _clear_visited[(rows * words + threads - 1) // threads, threads](visited, rows)
+            _layer0_beam[(rows + threads - 1) // threads, threads](
+                _numba_cuda.to_device(np.ascontiguousarray(queries[start:stop])),
+                self.data,
+                self.offsets,
+                self.neighbors,
+                _numba_cuda.to_device(np.ascontiguousarray(entries[start:stop])),
+                d_out,
+                visited,
+                cand_d,
+                cand_i,
+                cand_size,
+                best_d,
+                best_i,
+                best_size,
+                ef,
+            )
+            out[start:stop] = d_out.copy_to_host()
+        return out
 
 
 if _numba_cuda is not None:
@@ -285,6 +353,29 @@ if _numba_cuda is not None:
             _siftup(ds, ids, qi, last, 0, negated)
 
     @_numba_cuda.jit(device=True)
+    def _compact(ds, ids, sizes, qi, bound, keep_ties):
+        # Drop candidates that can no longer be expanded; see layer0_search.cu.
+        kept = 0
+        for i in range(sizes[qi]):
+            if ds[qi, i] < bound or (keep_ties and ds[qi, i] == bound):
+                ds[qi, kept] = ds[qi, i]
+                ids[qi, kept] = ids[qi, i]
+                kept += 1
+        sizes[qi] = kept
+        for i in range(kept // 2 - 1, -1, -1):
+            _siftup(ds, ids, qi, kept, i, False)
+
+    @_numba_cuda.jit(device=True)
+    def _mark(visited, qi, node):
+        # Set the node's visited bit. True if it was not set before.
+        bit = np.uint32(1) << np.uint32(node & 31)
+        word = visited[qi, node >> 5]
+        if word & bit:
+            return False
+        visited[qi, node >> 5] = word | bit
+        return True
+
+    @_numba_cuda.jit(device=True)
     def _squared_l2(q, data, idx, dim):
         acc = np.float32(0.0)
         for d in range(dim):
@@ -294,11 +385,10 @@ if _numba_cuda is not None:
 
     @_numba_cuda.jit
     def _clear_visited(visited, rows):
-        qi = _numba_cuda.blockIdx.x * _numba_cuda.blockDim.x + _numba_cuda.threadIdx.x
-        if qi >= rows:
-            return
-        for j in range(visited.shape[1]):
-            visited[qi, j] = 0
+        i = _numba_cuda.blockIdx.x * _numba_cuda.blockDim.x + _numba_cuda.threadIdx.x
+        words = visited.shape[1]
+        if i < rows * words:
+            visited[i // words, i % words] = 0
 
     @_numba_cuda.jit
     def _layer0_beam(
@@ -309,7 +399,7 @@ if _numba_cuda is not None:
         if qi >= queries.shape[0]:
             return
         dim = queries.shape[1]
-        n_vectors = data.shape[0]
+        cap = cand_d.shape[1]
         q = queries[qi]
         entry = entries[qi]
         d0 = _squared_l2(q, data, entry, dim)
@@ -317,7 +407,7 @@ if _numba_cuda is not None:
         best_size[qi] = 0
         _heappush(cand_d, cand_i, cand_size, qi, d0, entry, False)
         _heappush(best_d, best_i, best_size, qi, d0, entry, True)
-        visited[qi, entry] = 1
+        _mark(visited, qi, entry)
 
         pop_d = _numba_cuda.local.array(1, dtype=np.float32)
         pop_i = _numba_cuda.local.array(1, dtype=np.int32)
@@ -328,11 +418,14 @@ if _numba_cuda is not None:
             c = pop_i[0]
             for e in range(offsets[c], offsets[c + 1]):
                 nbr = neighbors[e]
-                if visited[qi, nbr] != 0:
+                if not _mark(visited, qi, nbr):
                     continue
-                visited[qi, nbr] = 1
                 dn = _squared_l2(q, data, nbr, dim)
                 if best_size[qi] < ef or dn < best_d[qi, 0]:
+                    if cand_size[qi] == cap:
+                        _compact(cand_d, cand_i, cand_size, qi, best_d[qi, 0], True)
+                        if cand_size[qi] == cap:
+                            _compact(cand_d, cand_i, cand_size, qi, best_d[qi, 0], False)
                     _heappush(cand_d, cand_i, cand_size, qi, dn, nbr, False)
                     _heappush(best_d, best_i, best_size, qi, dn, nbr, True)
                     if best_size[qi] > ef:

@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from benchmarks.recall import recall_at_k
 from vecstore.brute_force import knn
@@ -78,3 +79,59 @@ def test_heuristic_not_worse_on_clustered_data():
         recalls[h] = recall_at_k(index.search_batch(q, k=10, ef=32), truth, 10)
     assert recalls[True] > recalls[False]
     assert recalls[True] > 0.9
+
+
+def _plain_heuristic(index, candidates, m):
+    """Algorithm 4 written one candidate at a time, as a reference."""
+    kept, pruned = [], []
+    for d, c in candidates:
+        if len(kept) >= m:
+            break
+        if kept and (index._dist(index.data[c], kept) < d).any():
+            pruned.append(c)
+        else:
+            kept.append(c)
+    return kept + pruned[: m - len(kept)]
+
+
+def test_heuristic_matches_plain_version():
+    data, q = _clustered(n=400, nq=20)
+    index = HNSW(dim=data.shape[1], M=8)
+    index.data = data
+    for query in q:
+        d = index._dist(query, np.arange(len(data)))
+        order = np.lexsort((np.arange(len(data)), d))[:100]
+        candidates = [(float(d[i]), int(i)) for i in order]
+        for m in (1, 8, 32):
+            assert index._select_heuristic(candidates, m) == _plain_heuristic(index, candidates, m)
+
+
+def test_search_batch_shape_is_always_n_by_k():
+    index = HNSW(dim=4)
+    assert (index.search_batch(np.zeros((2, 4)), k=3) == -1).all()
+    index.add(np.eye(4)[:2])
+    assert index.search_batch(np.zeros((0, 4)), k=3).shape == (0, 3)
+    got = index.search_batch(np.zeros((2, 4)), k=3)
+    assert got.shape == (2, 3)
+    assert (got[:, 2] == -1).all() and (got[:, :2] >= 0).all()
+
+
+def test_rejects_m_below_two():
+    with pytest.raises(ValueError):
+        HNSW(dim=4, M=1)
+
+
+@pytest.mark.parametrize("n", [0, 1, 500])
+def test_save_load_roundtrip(tmp_path, n):
+    data, q = _data(n=600)
+    index = HNSW(dim=data.shape[1], M=8, seed=3, heuristic=False)
+    index.add(data[:n])
+    index.save(tmp_path / "index.bin")
+    loaded = HNSW.load(tmp_path / "index.bin")
+    assert loaded.graph == index.graph
+    assert (loaded.M, loaded.heuristic, loaded.entry) == (8, False, index.entry)
+    np.testing.assert_array_equal(loaded.search_batch(q, 10), index.search_batch(q, 10))
+    # the random level stream continues too, so later inserts agree
+    index.add(data[n:])
+    loaded.add(data[n:])
+    assert loaded.graph == index.graph

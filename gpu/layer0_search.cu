@@ -4,10 +4,18 @@
 // on the layer-0 CSR graph. Upper layers stay on the host; this kernel is
 // the wide base layer.
 //
-// The candidate heap is unbounded (one slot per database vector, and each
-// node is pushed at most once). The result beam is capped at ef, and ef
-// must be <= K_MAX. Heap ordering matches gpu/heap.py, including the
-// (-distance, id) beam whose root is the worst kept neighbor.
+// The result beam holds ef + 1 pairs (a full beam pushes one extra node and
+// pops it back to ef), with ef <= K_MAX. Heap ordering matches gpu/heap.py,
+// including the (-distance, id) beam whose root is the worst kept neighbor.
+//
+// The candidate heap has cand_cap > ef slots. When it fills up, candidates
+// farther than the beam's worst are dropped: the beam only shrinks, so popping
+// one of those would end the search anyway. At most ef pushed nodes can be
+// strictly closer than the beam's worst, so if exact ties still fill the heap
+// they are dropped too. Only that last case can differ from the unbounded heap.
+//
+// visited is a bitmap of (n_vectors + 31) / 32 words per query, cleared by
+// clear_visited before each launch.
 
 #include <stdint.h>
 
@@ -88,6 +96,31 @@ __device__ void heappop(float* ds, int* ids, int* size, float* od, int* oi, bool
     }
 }
 
+// Drop candidates that can no longer be expanded, then restore the heap.
+// keep_ties says whether candidates exactly at the bound survive.
+__device__ void compact(float* ds, int* ids, int* size, float bound, bool keep_ties) {
+    int kept = 0;
+    for (int i = 0; i < *size; ++i) {
+        if (ds[i] < bound || (keep_ties && ds[i] == bound)) {
+            ds[kept] = ds[i];
+            ids[kept] = ids[i];
+            ++kept;
+        }
+    }
+    *size = kept;
+    for (int i = kept / 2 - 1; i >= 0; --i) {
+        siftup(ds, ids, kept, i, false);
+    }
+}
+
+// Launch with at least n_words total threads, n_words = rows * words per row.
+extern "C" __global__ void clear_visited(uint32_t* __restrict__ visited, long long n_words) {
+    long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_words) {
+        visited[i] = 0;
+    }
+}
+
 extern "C" __global__ void layer0_beam(
     const float* __restrict__ queries,
     const float* __restrict__ data,
@@ -95,7 +128,7 @@ extern "C" __global__ void layer0_beam(
     const int* __restrict__ neighbors,
     const int* __restrict__ entries,
     int* __restrict__ out,
-    uint8_t* __restrict__ visited,
+    uint32_t* __restrict__ visited,
     float* __restrict__ cand_d,
     int* __restrict__ cand_i,
     int* __restrict__ cand_size,
@@ -105,20 +138,20 @@ extern "C" __global__ void layer0_beam(
     int n_queries,
     int n_vectors,
     int dim,
-    int ef
+    int ef,
+    int cand_cap
 ) {
     int qi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (qi >= n_queries || ef > K_MAX) {
+    if (qi >= n_queries || ef > K_MAX || cand_cap <= ef) {
         return;
     }
 
     const float* q = queries + static_cast<long long>(qi) * dim;
-    float* cd = cand_d + static_cast<long long>(qi) * n_vectors;
-    int* ci = cand_i + static_cast<long long>(qi) * n_vectors;
-    // +1 so a full beam can push one extra node and then pop it back to ef.
-    float* bd = best_d + static_cast<long long>(qi) * (K_MAX + 1);
-    int* bi = best_i + static_cast<long long>(qi) * (K_MAX + 1);
-    uint8_t* seen = visited + static_cast<long long>(qi) * n_vectors;
+    float* cd = cand_d + static_cast<long long>(qi) * cand_cap;
+    int* ci = cand_i + static_cast<long long>(qi) * cand_cap;
+    float* bd = best_d + static_cast<long long>(qi) * (ef + 1);
+    int* bi = best_i + static_cast<long long>(qi) * (ef + 1);
+    uint32_t* seen = visited + static_cast<long long>(qi) * ((n_vectors + 31) / 32);
 
     int entry = entries[qi];
     float d0 = squared_l2(q, data + static_cast<long long>(entry) * dim, dim);
@@ -126,7 +159,7 @@ extern "C" __global__ void layer0_beam(
     best_size[qi] = 0;
     heappush(cd, ci, cand_size + qi, d0, entry, false);
     heappush(bd, bi, best_size + qi, d0, entry, true);
-    seen[entry] = 1;
+    seen[entry >> 5] |= 1u << (entry & 31);
 
     while (cand_size[qi] > 0) {
         float d;
@@ -137,12 +170,19 @@ extern "C" __global__ void layer0_beam(
         }
         for (int e = offsets[c]; e < offsets[c + 1]; ++e) {
             int nbr = neighbors[e];
-            if (seen[nbr]) {
+            uint32_t bit = 1u << (nbr & 31);
+            if (seen[nbr >> 5] & bit) {
                 continue;
             }
-            seen[nbr] = 1;
+            seen[nbr >> 5] |= bit;
             float dn = squared_l2(q, data + static_cast<long long>(nbr) * dim, dim);
             if (best_size[qi] < ef || dn < bd[0]) {
+                if (cand_size[qi] == cand_cap) {
+                    compact(cd, ci, cand_size + qi, bd[0], true);
+                    if (cand_size[qi] == cand_cap) {
+                        compact(cd, ci, cand_size + qi, bd[0], false);
+                    }
+                }
                 heappush(cd, ci, cand_size + qi, dn, nbr, false);
                 heappush(bd, bi, best_size + qi, dn, nbr, true);
                 if (best_size[qi] > ef) {
