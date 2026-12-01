@@ -11,11 +11,15 @@ from pathlib import Path
 import numpy as np
 
 try:
+    from numba import config as _numba_config
     from numba import cuda as _numba_cuda
 except ImportError:  # pragma: no cover - numba is optional for the CUDA path
-    _numba_cuda = None
+    _numba_config = _numba_cuda = None
 
 KERNEL_SOURCE = Path(__file__).with_name("l2_distance.cu")
+# True under NUMBA_ENABLE_CUDASIM=1, where kernels run in Python on the CPU.
+# Results are meaningful there, timings are not.
+CUDA_SIMULATED = bool(_numba_config is not None and _numba_config.ENABLE_CUDASIM)
 
 
 def pairwise_squared_l2(queries, data, backend="auto") -> np.ndarray:
@@ -85,18 +89,20 @@ def _cuda_l2(queries: np.ndarray, data: np.ndarray) -> np.ndarray:
     n_queries = queries.shape[0]
     n_vectors = data.shape[0]
     out = _numba_cuda.device_array((n_queries, n_vectors), dtype=np.float32)
+    launch_l2(_numba_cuda.to_device(queries), _numba_cuda.to_device(data), out)
+    _numba_cuda.synchronize()
+    return out.copy_to_host()
+
+
+def launch_l2(d_queries, d_data, d_out) -> None:
+    """Run K1 on device arrays. ``d_out`` has shape (n_queries, n_vectors)."""
+    n_queries, n_vectors = d_out.shape
     threads = (16, 16)
     blocks = (
         (n_vectors + threads[0] - 1) // threads[0],
         (n_queries + threads[1] - 1) // threads[1],
     )
-    _batched_squared_l2[blocks, threads](
-        _numba_cuda.to_device(queries),
-        _numba_cuda.to_device(data),
-        out,
-    )
-    _numba_cuda.synchronize()
-    return out.copy_to_host()
+    _batched_squared_l2[blocks, threads](d_queries, d_data, d_out)
 
 
 if _numba_cuda is not None:

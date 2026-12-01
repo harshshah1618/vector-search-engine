@@ -70,13 +70,17 @@ def _resolve_backend(backend: str, k: int) -> str:
 
 
 def _cuda_topk(distances: np.ndarray, k: int) -> np.ndarray:
-    n_queries = distances.shape[0]
-    out = _numba_cuda.device_array((n_queries, k), dtype=np.int32)
-    threads = 128
-    blocks = (n_queries + threads - 1) // threads
-    _per_query_topk[blocks, threads](_numba_cuda.to_device(distances), out, k)
+    out = _numba_cuda.device_array((distances.shape[0], k), dtype=np.int32)
+    launch_topk(_numba_cuda.to_device(distances), out, k)
     _numba_cuda.synchronize()
     return out.copy_to_host().astype(np.int64, copy=False)
+
+
+def launch_topk(d_distances, d_out, k: int) -> None:
+    """Run K2 on device arrays. ``d_out`` has shape (n_queries, k)."""
+    threads = 128
+    blocks = (d_distances.shape[0] + threads - 1) // threads
+    _per_query_topk[blocks, threads](d_distances, d_out, k)
 
 
 if _numba_cuda is not None:
@@ -94,6 +98,9 @@ if _numba_cuda is not None:
             best_i[t] = np.int32(-1)
         for j in range(n_vectors):
             d = dist[qi, j]
+            # Most entries are no better than the current k-th: skip the scan.
+            if best_i[k - 1] >= 0 and d >= best_d[k - 1]:
+                continue
             pos = k
             for t in range(k):
                 # Same rule as topk_select.cu: empty slots always lose, NaN

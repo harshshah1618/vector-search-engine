@@ -30,6 +30,10 @@ extern "C" __global__ void per_query_topk(
     const float* row = dist + static_cast<long long>(qi) * n_vectors;
     for (int j = 0; j < n_vectors; ++j) {
         float d = row[j];
+        // Most entries are no better than the current k-th: skip the scan.
+        if (best_i[k - 1] >= 0 && d >= best_d[k - 1]) {
+            continue;
+        }
         int pos = k;
         for (int t = 0; t < k; ++t) {
             // Empty slots always lose and NaN sorts last, like a stable
