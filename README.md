@@ -4,7 +4,6 @@
 
 A search engine that finds things by **meaning** instead of by keywords, built from scratch for our scientific computing final project.
 
-Based on [Sparshg3011/vector-search-engine](https://github.com/Sparshg3011/vector-search-engine) (MIT).
 
 ## What are we doing?
 
