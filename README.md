@@ -1,5 +1,7 @@
 # vector-search-engine
 
+<p align="center"><img src="assets/hero.png" alt="HNSW search: enter at the sparse top layer and hop closer layer by layer" width="900"></p>
+
 A search engine that finds things by **meaning** instead of by keywords, built from scratch for our scientific computing final project.
 
 Based on [Sparshg3011/vector-search-engine](https://github.com/Sparshg3011/vector-search-engine) (MIT).
