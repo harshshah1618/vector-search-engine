@@ -1,16 +1,39 @@
 # vector-search-engine
 
-Scientific computing final project: an HNSW approximate-nearest-neighbor index built from scratch in NumPy, benchmarked against FAISS, then ported to CUDA for batched GPU search.
+A search engine that finds things by **meaning** instead of by keywords, built from scratch for our scientific computing final project.
 
 Based on [Sparshg3011/vector-search-engine](https://github.com/Sparshg3011/vector-search-engine) (MIT).
 
-## Plan
+## What are we doing?
 
-1. Exact (brute-force) k-NN baseline in NumPy
-2. HNSW index: insertion, neighbor-selection heuristic, layered search
-3. Benchmarks vs FAISS on SIFT-1M and Fashion-MNIST (recall@10 vs latency)
-4. CUDA port: distance kernel, top-k selection, batched layer-0 search
-5. Results and write-up
+Modern AI turns almost anything (a photo, a song, a sentence, a product) into a list of numbers called a **vector**. Things that are similar end up with vectors that are close together, so "find me pictures like this one" becomes "find the vectors closest to this vector."
+
+The catch is speed. With a few thousand items you can compare against every one. With millions or billions, which is what photo search, recommendations and chatbots that look things up in documents deal with, checking everything is far too slow.
+
+We build the trick that makes this fast, called **HNSW** (Hierarchical Navigable Small World), from scratch in Python and NumPy. We then measure it against FAISS, the industry-standard library, and write GPU code (CUDA) to run many searches at once.
+
+## How does it work?
+
+Think of finding a house in a city you've never visited. You don't walk past every house. You take a highway to the right region, then main roads to the right neighborhood, then side streets to the right door.
+
+HNSW builds that road network over the data. The top layer has only a few items connected by long links, and each lower layer has more items with shorter links. A search starts at the top, hops to whichever neighbor is closer to what you want, drops down a layer, and repeats. It reaches the answer after looking at a tiny fraction of the data.
+
+The price is that the answer is *approximately* the nearest one. Occasionally the true best match is missed, so the real question is how much speed you get for how little accuracy you give up.
+
+## Why is it interesting?
+
+- **It's behind a lot of everyday tech.** The same idea powers image search, "you might also like" recommendations, and the lookup step that lets AI chatbots search your documents.
+- **It's a real tradeoff.** One setting (`ef`) slides between "fast" and "never wrong", and we can measure exactly what each setting costs.
+- **We can check ourselves against the real thing.** On SIFT-1M (one million image descriptors), our from-scratch version finds the right neighbors about as often as FAISS does.
+- **The speed gap is the fun part.** Pure Python is several times slower than FAISS's optimized C++, so we wrote GPU kernels for the distance math, picking the best results, and the layer-0 search, so thousands of queries can run in parallel.
+
+## What's built
+
+1. Exact (brute-force) k-NN baseline in NumPy, used as the ground truth
+2. HNSW index: insertion, neighbor-selection heuristic, layered search, save/load
+3. Benchmarks vs FAISS on SIFT-1M and Fashion-MNIST (recall@10 vs speed)
+4. CUDA kernels: distance, top-k selection, batched layer-0 search
+5. Results and plots in [RESULTS.md](RESULTS.md)
 
 ## Usage
 
