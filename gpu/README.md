@@ -49,18 +49,28 @@ vectors), where some ties are dropped.
 | Numba kernels, simulated | `NUMBA_ENABLE_CUDASIM=1 pytest` | `requirements-gpu.txt` |
 | Numba kernels, real | `pytest` (the CUDA tests stop being skipped) | a CUDA device and `requirements-gpu.txt` |
 
-The first three have been run. **The kernels have not been run on a physical GPU
-yet**, so there are no GPU timings. To get them, on a CUDA machine:
+The first three have been run. The kernels have also been run on a USC CARC
+Discovery GPU: Slurm job 15305458, `gpu` partition, node `e21-04`, one GPU
+(`--gpus-per-task=1`). pytest was 64 passed, 1 skipped, 6 warnings, in 51.30s.
+The skip is `test_gpu_flag_fails_without_cuda`, which only runs when there is no
+CUDA device. The warnings are Numba low-occupancy warnings on the small test grids.
+
+SIFT-1M from that job (1,000,000 x 128, 10,000 queries, k=10) is in
+[results/sift-1m-gpu.csv](../results/sift-1m-gpu.csv), plotted in
+[results/sift-1m-gpu.png](../results/sift-1m-gpu.png), and written up in
+[RESULTS.md](../RESULTS.md). To reproduce it on a CUDA machine:
 
 ```bash
 pip install -r requirements-gpu.txt
 pytest
 python -m benchmarks.run --hdf5 data/sift-128-euclidean.hdf5 --n 0 --nq 10000 \
     --index data/sift-1m.npz --faiss --gpu --csv results/sift-1m-gpu.csv
-python -m benchmarks.plot results/sift-1m-gpu.csv -o results/sift-1m-gpu.png --title "SIFT-1M"
+python -m benchmarks.plot results/sift-1m-gpu.csv -o results/sift-1m-gpu.png --title "SIFT-1M, Discovery GPU"
 ```
 
 Copying `data/sift-1m.npz` and `data/sift-1m.npz.json` over skips the index build.
+The build time recorded for our index in that csv is 4,567 s.
 
 Known limit: K2 uses one thread per query. Exact search on 1M vectors fits only
-67 queries per launch, so it leaves most of a GPU idle.
+67 queries per launch, so it leaves most of a GPU idle. On the Discovery run that
+was 140 qps, and 257 ms for a single query.

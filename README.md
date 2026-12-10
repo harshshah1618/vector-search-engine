@@ -26,7 +26,7 @@ The price is that the answer is *approximately* the nearest one. Occasionally th
 - **It's behind a lot of everyday tech.** The same idea powers image search, "you might also like" recommendations, and the lookup step that lets AI chatbots search your documents.
 - **It's a real tradeoff.** One setting (`ef`) slides between "fast" and "never wrong", and we can measure exactly what each setting costs.
 - **We can check ourselves against the real thing.** On SIFT-1M (one million image descriptors), our from-scratch version finds the right neighbors about as often as FAISS does.
-- **The speed gap is the fun part.** Our Python version is 4 to 6 times slower than FAISS's optimized C++ at the same accuracy, so we wrote GPU kernels for the distance math, picking the best results, and the layer-0 search, so thousands of queries can run in parallel. They pass their tests in a simulator but have not been timed on a real GPU yet.
+- **The speed gap is the fun part.** Our Python version is 4 to 6 times slower than FAISS's optimized C++ at the same accuracy, so we wrote GPU kernels for the distance math, picking the best results, and the layer-0 search, so thousands of queries can run in parallel. On a USC CARC Discovery GPU, a batch of 10,000 queries is faster than single-thread FAISS once `ef` is past 10. One query at a time, launching the kernel costs more than the search.
 
 ## What's built
 
@@ -51,6 +51,7 @@ python -m benchmarks.run --hdf5 data/fashion-mnist-784-euclidean.hdf5 --n 20000 
 # full train split; the built index is saved and reused, then the csv is plotted
 python -m benchmarks.run --hdf5 data/sift-128-euclidean.hdf5 --n 0 --nq 1000 --index data/sift-1m.npz --faiss --csv results/sift-1m.csv
 python -m benchmarks.plot results/sift-1m.csv -o results/sift-1m.png --title SIFT-1M
+python -m benchmarks.plot results/sift-1m-gpu.csv -o results/sift-1m-gpu.png --title "SIFT-1M, Discovery GPU"
 
 # add the CUDA kernels to the comparison (needs a CUDA device)
 pip install -r requirements-gpu.txt
@@ -80,10 +81,32 @@ SIFT-1M, M=16, ef_construction=100, one CPU thread:
 
 Recall is on par with FAISS, and search is about 6 times slower than FAISS at matched
 recall of 0.97 to 0.99. Building the index takes 1,321 s (ours) against 94 s (FAISS).
+That table is an Apple M5 with 1,000 queries.
 [RESULTS.md](RESULTS.md) has Fashion-MNIST, latency, build times and plots.
 
-The CUDA kernels in [gpu/](gpu/README.md) pass their tests in simulation but have not
-been run on a physical GPU yet, so there are no GPU timings.
+Same index settings on a USC CARC Discovery GPU (Slurm job 15305458, `gpu` partition,
+node `e21-04`, one GPU from `--gpus-per-task=1`), with 10,000 queries. NumPy and FAISS
+in this table are that node's CPU, still one thread, so the qps is not the Apple M5
+number above.
+
+![SIFT-1M on a Discovery GPU](results/sift-1m-gpu.png)
+
+| ef | recall@10 (ours) | qps (NumPy) | qps (CUDA) | recall@10 (FAISS) | qps (FAISS) |
+|---:|---:|---:|---:|---:|---:|
+| 10 | 0.733 | 1,746 | 24.0k | 0.700 | 23.8k |
+| 40 | 0.930 | 788 | 17.0k | 0.919 | 9,158 |
+| 160 | 0.992 | 252 | 8,083 | 0.989 | 2,797 |
+
+CUDA search has the same recall as our NumPy search at every `ef`. In a batch it is
+about the same speed as single-thread FAISS at `ef=10` (24.0k against 23.8k qps) and
+about 2.9 times faster at `ef=160`. At recall 0.97 to 0.99 that is 2.5 to 2.9 times
+faster than FAISS, and 28 to 32 times faster than our NumPy search. One query at a
+time it is 10 to 11 times slower than NumPy (5.8 ms against 0.59 ms at `ef=10`),
+because launching the kernel costs more than the walk. Exact CUDA search is 140 qps
+at recall 0.999. The index is still built on the CPU: 4,567 s against 227 s for FAISS.
+pytest on that node was 64 passed, 1 skipped, 6 warnings, in 51.30s.
+[RESULTS.md](RESULTS.md) has every `ef` and the latencies, from
+[results/sift-1m-gpu.csv](results/sift-1m-gpu.csv).
 
 ## Team
 
