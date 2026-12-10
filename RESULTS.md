@@ -8,10 +8,11 @@ and with exact search.
 - **Recall is on par with FAISS.** At the same `M`, `ef_construction` and `ef`, ours
   is equal or slightly higher on all three datasets. On SIFT-1M at `ef=160` it is
   0.992 against 0.989.
-- **Search is roughly 4 to 7 times slower than FAISS at matched recall above 0.96**
-  on the two real datasets (FAISS interpolated between its measured points). The
-  gap grows to about 10 times on SIFT-1M at `ef=10`, and is about 15 times on the
-  small synthetic set, where per-call Python overhead dominates.
+- **Search is 4 to 6 times slower than FAISS at matched recall above 0.96** on the
+  two real datasets, and about 6 times on SIFT-1M at recall 0.97 to 0.99 (FAISS
+  interpolated between its measured points). The gap grows to about 9 times on
+  SIFT-1M at recall 0.71 (`ef=10`), and is 16 to 21 times on the small synthetic
+  set, where per-call Python overhead dominates.
 - **Build is 14 to 17 times slower than FAISS** on the real datasets (30 times on the synthetic one).
 - **HNSW beats brute force by 57 times in single-query latency** on SIFT-1M at 0.992
   recall (1.24 ms against 70 ms). In batches the gap is 6.6 times, because brute
