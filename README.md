@@ -26,7 +26,7 @@ The price is that the answer is *approximately* the nearest one. Occasionally th
 - **It's behind a lot of everyday tech.** The same idea powers image search, "you might also like" recommendations, and the lookup step that lets AI chatbots search your documents.
 - **It's a real tradeoff.** One setting (`ef`) slides between "fast" and "never wrong", and we can measure exactly what each setting costs.
 - **We can check ourselves against the real thing.** On SIFT-1M (one million image descriptors), our from-scratch version finds the right neighbors about as often as FAISS does.
-- **The speed gap is the fun part.** Pure Python is several times slower than FAISS's optimized C++, so we wrote GPU kernels for the distance math, picking the best results, and the layer-0 search, so thousands of queries can run in parallel.
+- **The speed gap is the fun part.** Our Python version is 4 to 6 times slower than FAISS's optimized C++ at the same accuracy, so we wrote GPU kernels for the distance math, picking the best results, and the layer-0 search, so thousands of queries can run in parallel. They pass their tests in a simulator but have not been timed on a real GPU yet.
 
 ## What's built
 
@@ -78,7 +78,8 @@ SIFT-1M, M=16, ef_construction=100, one CPU thread:
 | 40 | 0.921 | 2,575 | 0.909 | 22.4k |
 | 160 | 0.992 | 801 | 0.989 | 6,055 |
 
-Recall is on par with FAISS, and search is about 6x slower at matched recall around 0.97 to 0.99.
+Recall is on par with FAISS, and search is about 6 times slower than FAISS at matched
+recall of 0.97 to 0.99. Building the index takes 1,321 s (ours) against 94 s (FAISS).
 [RESULTS.md](RESULTS.md) has Fashion-MNIST, latency, build times and plots.
 
 The CUDA kernels in [gpu/](gpu/README.md) pass their tests in simulation but have not
